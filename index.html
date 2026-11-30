@@ -163,12 +163,12 @@
 
         <div id="form-error" role="alert" class="hidden mt-4 rounded-2xl border-2 border-[#e3b93c] bg-gray-900 text-white p-4 text-sm"></div>
 
-        <button id="pay" type="submit" aria-disabled="true"
-                class="mt-4 flex items-center justify-center gap-3 w-full bg-gray-900 text-white text-center py-4 rounded-full font-semibold aria-disabled:opacity-50">
+        <button id="pay" type="submit" disabled
+                class="mt-4 flex items-center justify-center gap-3 w-full bg-gray-900 text-white text-center py-4 rounded-full font-semibold disabled:opacity-50 disabled:cursor-not-allowed">
           <svg id="pay-spinner" class="hidden animate-spin h-5 w-5 text-[#e3b93c]" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="3" class="opacity-25"></circle><path d="M22 12a10 10 0 0 0-10-10" stroke="currentColor" stroke-width="3" stroke-linecap="round"></path></svg>
           <span id="pay-label">Pay Now with Square</span>
         </button>
-        <p id="pay-hint" class="text-xs text-gray-500 text-center mt-3"><i class="fa-solid fa-lock" aria-hidden="true"></i> Secure checkout with Square. Your shoe details are attached to your order automatically.</p>
+        <p id="pay-hint" class="text-xs text-gray-500 text-center mt-3"><i class="fa-solid fa-lock" aria-hidden="true"></i> Secure checkout with Square. Pay stays off until a valid email and the other required details are filled in. Your shoe details are attached to your order automatically.</p>
       </form>
 
       <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-8">
@@ -266,7 +266,8 @@
       coverage.disabled = rand.value === "none";
       $("total").textContent = "$" + totalDollars();
       $("dropoff-note").classList.toggle("hidden", dropoff.value !== "arrange");
-      pay.setAttribute("aria-disabled", String(!isValid() || busy));
+      // disabled (not aria-disabled) so Pay cannot submit until the form, including a real email, is valid.
+      pay.disabled = !isValid() || busy;
     }
     function setFieldError(el, errId, msg) {
       el.setAttribute("aria-invalid", String(!!msg));
@@ -329,7 +330,10 @@
       setBusy(false);
     });
 
-    checks.forEach(([el, errId]) => { $(errId).dataset.msg = $(errId).textContent; });
+    checks.forEach(([el, errId, ok]) => {
+      $(errId).dataset.msg = $(errId).textContent;
+      el.addEventListener("blur", () => setFieldError(el, errId, ok() ? "" : $(errId).dataset.msg));
+    });
     [rubber, rand, coverage, dropoff].forEach((el) => el.addEventListener("change", update));
     [model, size, cname, email, phone].forEach((el) => el.addEventListener("input", () => {
       if (el.getAttribute("aria-invalid") === "true") setFieldError(el, el.getAttribute("aria-describedby"), "");

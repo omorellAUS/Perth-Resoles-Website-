@@ -68,7 +68,9 @@ export async function buildPaidOrder(env, order, payment, rec, via) {
     square_payment_id: payment.id,
     paid_at: payment.updated_at || payment.created_at,
     customer_name: name || "",
-    email: payment.buyer_email_address || (rec && rec.email) || (customer && customer.email_address) || "",
+    // The email typed on the order form is the order email. Square's buyer email is only a
+    // fallback when that saved form email is missing (older payments, or no order record).
+    email: (rec && rec.email) || payment.buyer_email_address || (customer && customer.email_address) || "",
     phone: (rec && rec.phone) || (customer && customer.phone_number) || "",
     service: li.name || "",
     rubber: rubber.sheetRubber || "Other",

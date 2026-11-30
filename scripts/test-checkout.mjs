@@ -16,14 +16,20 @@ const cases = [
   ["rand chosen but no coverage", { ...valid, rand_coverage: "" }, 400],
   ["unknown rubber", { ...valid, rubber: "cheap-rubber" }, 400],
   ["tampered price (client says $1)", { ...valid, expected_total: 1 }, 409],
-  ["Square-rejected prefill email (example.com) -> retried without prefill", { ...valid, email: "someone@example.com" }, 200],
+  ["form email stays on the link, or checkout is refused", { ...valid, email: "someone@example.com" }, "keep-email"],
   ["tampered price fields ignored (price/amount/total injected)", { ...valid, price: 1, amount: 100, total: 1 }, 200],
 ];
 let fails = 0;
 for (const [name, body, want] of cases) {
   const res = await fetch(BASE + "/api/checkout", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   const data = await res.json();
-  const ok = res.status === want;
+  const keptEmail = data.square_request && data.square_request.body && data.square_request.body.pre_populated_data
+    && data.square_request.body.pre_populated_data.buyer_email === body.email;
+  const ok = want === "keep-email"
+    ? (res.status === 200 && data.dry_run && keptEmail)
+      || (res.status === 200 && data.url && !data.dry_run)
+      || (res.status === 400 && data.fields && data.fields.email && !data.url)
+    : res.status === want;
   if (!ok) fails++;
   const short = data.url ? { url: data.url, ref: data.ref, amount: data.amount, dry_run: !!data.dry_run } : data;
   console.log(`${ok ? "PASS" : "FAIL"} [${res.status}] ${name}\n      ${JSON.stringify(short)}`);
