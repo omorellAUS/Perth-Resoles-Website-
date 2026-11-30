@@ -90,6 +90,27 @@ export function validateOrder(body) {
   return { order: o, errors };
 }
 
+function squareErrorFields(data) {
+  return ((data && data.errors) || []).map((e) => e.field || "");
+}
+
+// Square rejected only the optional prefilled phone, not the form email.
+function phonePrefillOnly(fields) {
+  return fields.length > 0 && fields.every((f) => f.startsWith("pre_populated_data.buyer_phone_number"));
+}
+
+function prefillOnly(fields) {
+  return fields.length > 0 && fields.every((f) => f.startsWith("pre_populated_data"));
+}
+
+// Checkout cannot start unless this exact form email will be on the payment link.
+function emailRequiredResponse() {
+  return json({
+    error: "Please enter a valid email address.",
+    fields: { email: "Please enter a valid email address." },
+  }, 400);
+}
+
 // ---------- checkout ----------
 
 async function handleCheckout(request, env, url) {
@@ -181,6 +202,10 @@ async function handleCheckout(request, env, url) {
   // Square rejects empty metadata values (e.g. rand_coverage when there is no rand repair).
   for (const [k, v] of Object.entries(reqBody.order.metadata)) if (v === "") delete reqBody.order.metadata[k];
   if (o.phone_e164) reqBody.pre_populated_data.buyer_phone_number = o.phone_e164;
+  // Refuse before dry-run or Square. A link without this email can be paid under a different email, or none.
+  if (!reqBody.pre_populated_data || reqBody.pre_populated_data.buyer_email !== o.email) {
+    return emailRequiredResponse();
+  }
 
   const endpoint = `${SQUARE_BASE[squareEnv]}/v2/online-checkout/payment-links`;
 
@@ -196,17 +221,35 @@ async function handleCheckout(request, env, url) {
     });
   }
 
+  // Never create a payment link that does not carry the email from the order form.
+  // Dropping pre_populated_data lets Square open checkout with a different email, or none.
+  const linkHasFormEmail = () =>
+    !!(reqBody.pre_populated_data && reqBody.pre_populated_data.buyer_email === o.email);
+  if (!linkHasFormEmail()) return emailRequiredResponse();
+
   let { ok: resOk, status: resStatus, data } = await sq(env, "POST", "/v2/online-checkout/payment-links", reqBody);
-  // If Square rejects only the optional pre-filled email/phone, retry once without it:
-  // the customer simply types it on Square's page instead of being blocked here.
-  const errFields = (data.errors || []).map((e) => e.field || "");
-  if (!resOk && errFields.length && errFields.every((f) => f.startsWith("pre_populated_data"))) {
-    console.warn("Square rejected pre-filled buyer details; retrying without them.");
-    delete reqBody.pre_populated_data;
+  let errFields = squareErrorFields(data);
+  // Phone is optional. If Square rejects only that prefilled number, retry once without it
+  // and keep buyer_email. Any rejection of the form email stops here: no payment link.
+  if (!resOk && phonePrefillOnly(errFields) && linkHasFormEmail()) {
+    console.warn("Square rejected the optional pre-filled phone; retrying with the form email only.");
+    delete reqBody.pre_populated_data.buyer_phone_number;
     reqBody.idempotency_key = crypto.randomUUID();
+    if (!linkHasFormEmail()) return emailRequiredResponse();
     ({ ok: resOk, status: resStatus, data } = await sq(env, "POST", "/v2/online-checkout/payment-links", reqBody));
+    errFields = squareErrorFields(data);
   }
   if (!resOk || !data.payment_link || !data.payment_link.url) {
+    if (prefillOnly(errFields) && !phonePrefillOnly(errFields)) {
+      console.error("Square rejected the pre-filled form email; payment link not created.");
+      return emailRequiredResponse();
+    }
+    if (phonePrefillOnly(errFields)) {
+      return json({
+        error: "Please check your phone number, or leave it blank.",
+        fields: { phone: "Please check your phone number (e.g. 0412 345 678)." },
+      }, 400);
+    }
     const codes = (data.errors || []).map((e) => `${e.code}${e.field ? " (" + e.field + ")" : ""}`).join(", ");
     console.error(`Square CreatePaymentLink failed: HTTP ${resStatus} ${codes}`);
     return json({ error: "Sorry, we couldn't start the checkout. Please try again, or message us on Instagram." }, 502);
