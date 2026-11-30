@@ -4,7 +4,7 @@
 //   OUT/drafts/PR-xxxx.html/.txt   the email that WOULD be drafted
 //   OUT/<tab>.csv          the mock sheet tabs after each request
 // Like real Apps Script, POST /exec answers with a 302 redirect to a one-time URL holding the result.
-// Usage: SHARED_SECRET=... TEST_MODE=true OUT=/tmp/mock-sheet node apps-script/test/mock-sheet-server.mjs [port]
+// Usage: SHARED_SECRET=... OUT=/tmp/mock-sheet node apps-script/test/mock-sheet-server.mjs [port]
 import http from "node:http";
 import { mkdirSync, appendFileSync, writeFileSync } from "node:fs";
 import { createGas } from "./gas-mock.mjs";
@@ -12,7 +12,7 @@ import { createGas } from "./gas-mock.mjs";
 const PORT = Number(process.argv[2] || process.env.PORT || 8799);
 const OUT = process.env.OUT || "./mock-sheet-output";
 mkdirSync(OUT + "/drafts", { recursive: true });
-const gas = createGas({ props: { SHARED_SECRET: process.env.SHARED_SECRET || "test-secret", TEST_MODE: process.env.TEST_MODE || "true" } });
+const gas = createGas({ props: { SHARED_SECRET: process.env.SHARED_SECRET || "test-secret" } });
 const results = new Map();
 let n = 0;
 

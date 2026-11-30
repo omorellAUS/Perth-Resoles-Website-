@@ -3,21 +3,23 @@
  *
  * The website Worker POSTs one clean JSON per PAID order. This script:
  *   1. checks the shared secret,
- *   2. appends a row to 'Order Tracking' (or 'Test Orders' while TEST_MODE is on),
- *      skipping duplicate Order IDs and never overwriting the formula columns,
- *   3. creates a Gmail DRAFT confirmation email (never sends), guarded against home-address words.
+ *   2. appends a row to 'Orders Tracking', skipping duplicate Order IDs and never
+ *      writing the formula columns (O and S),
+ *   3. copies that same row onto the yearly backup tab (Backup 2026 until 1 Jan 2027
+ *      Australia/Perth, then Backup plus that Perth calendar year), without duplicating
+ *      an Order ID or writing columns O and S,
+ *   4. creates a Gmail DRAFT confirmation email (or sends it when AUTO_SEND is on),
+ *      guarded against home-address words.
  *
  * Script properties (Project Settings > Script properties):
- *   SHARED_SECRET  - same value as SHEET_WEBHOOK_SECRET in the website's .dev.vars / Worker secret
- *   TEST_MODE      - "true" (default) writes to 'Test Orders'; set "false" to use 'Order Tracking'
+ *   SHARED_SECRET  - same value as SHEET_WEBHOOK_SECRET on the Worker
  *   BLOCKED_WORDS  - comma list; a draft containing any of these is NOT created (logged instead)
  *   CREATE_DRAFTS  - "true" (default) / "false"  (turns confirmation emails on/off)
  *   AUTO_SEND      - "false" (default) saves a Gmail draft; "true" sends the confirmation automatically
  */
 
 var CONFIG = {
-  TRACKING_TAB: 'Order Tracking',
-  TEST_TAB: 'Test Orders',
+  TRACKING_TAB: 'Orders Tracking',
   PRICE_TAB: 'Price List',
   LOG_TAB: 'Automation Log',
   HEADERS: ['Order ID', 'Customer Name', 'Email', 'Phone', 'Order Date', 'Service', 'Rubber', 'Thickness',
@@ -68,43 +70,12 @@ function doPost(e) {
   }
 }
 
-/** Run once from the editor: sets safe defaults (Test mode ON) and creates a shared secret if missing. */
-function setupTestMode() {
-  var p = PropertiesService.getScriptProperties();
-  if (!p.getProperty('SHARED_SECRET')) {
-    p.setProperty('SHARED_SECRET', Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, ''));
-  }
-  if (!p.getProperty('TEST_MODE')) p.setProperty('TEST_MODE', 'true');
-  if (!p.getProperty('BLOCKED_WORDS')) p.setProperty('BLOCKED_WORDS', CONFIG.DEFAULT_BLOCKED_WORDS.join(','));
-  if (!p.getProperty('CREATE_DRAFTS')) p.setProperty('CREATE_DRAFTS', 'true');
-  getOrCreateTestTab_(SpreadsheetApp.getActiveSpreadsheet());
-  getLogSheet_(SpreadsheetApp.getActiveSpreadsheet());
-  Logger.log('Done. Copy SHARED_SECRET from Project Settings > Script properties into SHEET_WEBHOOK_SECRET.');
-}
-
-/** Run from the editor to try the whole thing without the website (writes to Test Orders in TEST_MODE). */
-function testWithSampleOrder() {
-  var cfg = props_();
-  var res = processOrder_({
-    type: 'order.paid', via: 'manual-test', environment: 'sandbox',
-    order_id: 'PR-' + (1000 + Math.floor(Math.random() * 9000)),
-    square_order_id: 'TEST-ORDER', square_payment_id: 'TEST-PAYMENT-' + Date.now(),
-    paid_at: new Date().toISOString(), customer_name: 'Test Customer', email: Session.getActiveUser().getEmail(),
-    phone: '+61412345678', service: 'Resole: Vibram XS Grip 4.0mm + Toe cap (both shoes)',
-    rubber: 'Vibram XS Grip', thickness: '4.0mm', rand_repair: 'Toe cap', rand_coverage: 'Both shoes', pairs: 1,
-    shoe_model: 'La Sportiva Solution', shoe_size: 'EU 41.5', amount_aud: 120,
-    dropoff: 'Drop off and Pick up at Urban Jungle Climbing Gym', dropoff_key: 'urban-jungle',
-    receipt_url: 'https://squareupsandbox.com/receipt/preview/TEST'
-  }, cfg);
-  Logger.log(JSON.stringify(res));
-}
-
 // ---------------- core ----------------
 
 function processOrder_(d, cfg) {
   if (!/^PR-\d{4}$/.test(String(d.order_id || ''))) throw new Error('missing/invalid order_id');
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sheet = cfg.testMode ? getOrCreateTestTab_(ss) : ss.getSheetByName(CONFIG.TRACKING_TAB);
+  var sheet = ss.getSheetByName(CONFIG.TRACKING_TAB);
   if (!sheet) throw new Error('tab not found: ' + CONFIG.TRACKING_TAB);
   checkHeaders_(sheet);
 
@@ -119,8 +90,14 @@ function processOrder_(d, cfg) {
       var samePayment = (d.receipt_url && receipts[i][0] === d.receipt_url) ||
         (d.square_payment_id && notes[i][0].indexOf(d.square_payment_id) >= 0) || !d.square_payment_id;
       if (samePayment) {
+        // Already on Orders Tracking: still make sure this Order ID is on the yearly backup.
+        var existing = readDataRow_(sheet, i + 2);
+        var copied = copyToYearBackup_(ss, d.order_id, existing, backupInstant_(d, existing));
         log_('INFO', d.order_id, 'Duplicate skipped', 'Already on ' + sheet.getName() + ' row ' + (i + 2) + ' (via ' + d.via + ')');
-        return { ok: true, status: 'duplicate', sheet: sheet.getName(), row: i + 2 };
+        return {
+          ok: true, status: 'duplicate', sheet: sheet.getName(), row: i + 2,
+          backup: copied.sheet, backupRow: copied.row, backupStatus: copied.status
+        };
       }
       // Same 4-digit number but a different Square payment: a genuinely different (older) order.
       log_('WARN', d.order_id, 'Order number reused', 'Row ' + (i + 2) + ' has the same Order ID but a different Square payment. New row added; please check.');
@@ -129,15 +106,28 @@ function processOrder_(d, cfg) {
 
   var mapped = mapOrder_(d, ss);
   var r = last + 1;
-  // Copy formats + dropdown rules from the row above so the new row looks like the rest.
+  writeDataRow_(sheet, r, mapped.row);
+  mapped.warnings.forEach(function (w) { log_('WARN', d.order_id, 'Mapping', w); });
+
+  // Draft/send before the backup copy. A backup problem then returns an error (so the
+  // Worker retries) without skipping the confirmation or adding a second email on the retry.
+  var draft = draftConfirmation_(d, mapped.service, cfg);
+  var backup = copyToYearBackup_(ss, d.order_id, mapped.row, backupInstant_(d, mapped.row));
+  log_('INFO', d.order_id, 'Order added', sheet.getName() + ' row ' + r + ' (via ' + d.via + '); email draft: ' + draft);
+  return {
+    ok: true, status: 'appended', sheet: sheet.getName(), row: r, draft: draft,
+    backup: backup.sheet, backupRow: backup.row, backupStatus: backup.status
+  };
+}
+
+/** Write A..N, P..R and T..V. Columns O (15) and S (19) are header ARRAYFORMULAs and are never set. */
+function writeDataRow_(sheet, r, row) {
   if (r - 1 >= 2) {
     var above = sheet.getRange(r - 1, 1, 1, CONFIG.HEADERS.length);
     var target = sheet.getRange(r, 1, 1, CONFIG.HEADERS.length);
     above.copyTo(target, SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
     above.copyTo(target, SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
   }
-  var row = mapped.row;
-  // Write around the formula columns (O and S) so the header ARRAYFORMULAs keep working.
   sheet.getRange(r, 1, 1, 14).setValues([row.slice(0, 14)]);   // A..N
   sheet.getRange(r, 16, 1, 3).setValues([row.slice(15, 18)]);  // P..R
   sheet.getRange(r, 20, 1, 3).setValues([row.slice(19, 22)]);  // T..V
@@ -147,11 +137,14 @@ function processOrder_(d, cfg) {
       sheet.getRange(r - 1, c).copyTo(sheet.getRange(r, c), SpreadsheetApp.CopyPasteType.PASTE_FORMULA, false);
     }
   });
-  mapped.warnings.forEach(function (w) { log_('WARN', d.order_id, 'Mapping', w); });
+}
 
-  var draft = draftConfirmation_(d, mapped.service, cfg);
-  log_('INFO', d.order_id, 'Order added', sheet.getName() + ' row ' + r + ' (via ' + d.via + '); email draft: ' + draft);
-  return { ok: true, status: 'appended', sheet: sheet.getName(), row: r, draft: draft };
+/** Read one data row, leaving O and S empty so a later write cannot clobber the array formulas. */
+function readDataRow_(sheet, r) {
+  var left = sheet.getRange(r, 1, 1, 14).getValues()[0];
+  var mid = sheet.getRange(r, 16, 1, 3).getValues()[0];
+  var right = sheet.getRange(r, 20, 1, 3).getValues()[0];
+  return left.concat([null], mid, [null], right);
 }
 
 /** Pure mapping from the Worker JSON to the 22 sheet columns (index 0 = column A). */
@@ -314,11 +307,17 @@ function renderConfirmationEmail_(d, service) {
 
 // ---------------- sheet helpers ----------------
 
-function checkHeaders_(sheet) {
+function checkHeaders_(sheet, alreadyWritten) {
   var got = sheet.getRange(1, 1, 1, CONFIG.HEADERS.length).getDisplayValues()[0];
   for (var i = 0; i < CONFIG.HEADERS.length; i++) {
+    // O and S are ARRAYFORMULA headers. A broken spill displays #REF! in the header cell and
+    // must not block the order write. Every other header, including Order ID, is still checked.
+    if (CONFIG.FORMULA_COLS.indexOf(i + 1) >= 0) continue;
     if (String(got[i]).trim() !== CONFIG.HEADERS[i]) {
-      throw new Error('Column ' + (i + 1) + ' of ' + sheet.getName() + ' is "' + got[i] + '", expected "' + CONFIG.HEADERS[i] + '". Nothing written.');
+      var tail = alreadyWritten
+        ? ' Orders Tracking was kept; this tab was not changed.'
+        : ' Nothing written.';
+      throw new Error('Column ' + (i + 1) + ' of ' + sheet.getName() + ' is "' + got[i] + '", expected "' + CONFIG.HEADERS[i] + '".' + tail);
     }
   }
 }
@@ -332,13 +331,50 @@ function lastOrderRow_(sheet) {
   return 1;
 }
 
-function getOrCreateTestTab_(ss) {
-  var t = ss.getSheetByName(CONFIG.TEST_TAB);
+/**
+ * Backup tab for the order's paid time in Australia/Perth.
+ * Until 1 Jan 2027 that tab is Backup 2026. From then it is Backup plus the Perth calendar year.
+ */
+function backupTabName_(when) {
+  var d = (when instanceof Date && !isNaN(when.getTime())) ? when : new Date();
+  var year = Number(Utilities.formatDate(d, 'Australia/Perth', 'yyyy'));
+  if (!(year >= 2027)) return 'Backup 2026';
+  return 'Backup ' + year;
+}
+
+function backupInstant_(d, row) {
+  var paid = d && d.paid_at ? new Date(d.paid_at) : null;
+  if (paid && !isNaN(paid.getTime())) return paid;
+  if (row && row[4] instanceof Date && !isNaN(row[4].getTime())) return row[4];
+  return new Date();
+}
+
+/** Append the row to the yearly backup unless that Order ID is already there. Never overwrites a row. */
+function copyToYearBackup_(ss, orderId, row, when) {
+  var name = backupTabName_(when);
+  var sheet = getOrCreateBackupTab_(ss, name);
+  checkHeaders_(sheet, true);
+  var last = lastOrderRow_(sheet);
+  if (last >= 2) {
+    var ids = sheet.getRange(2, 1, last - 1, 1).getDisplayValues();
+    for (var i = 0; i < ids.length; i++) {
+      if (String(ids[i][0]).trim() === String(orderId).trim()) {
+        return { sheet: name, row: i + 2, status: 'present' };
+      }
+    }
+  }
+  writeDataRow_(sheet, last + 1, row);
+  return { sheet: name, row: last + 1, status: 'copied' };
+}
+
+function getOrCreateBackupTab_(ss, name) {
+  var t = ss.getSheetByName(name);
   if (t) return t;
   var src = ss.getSheetByName(CONFIG.TRACKING_TAB);
-  t = ss.insertSheet(CONFIG.TEST_TAB);
+  if (!src) throw new Error('tab not found: ' + CONFIG.TRACKING_TAB);
+  t = ss.insertSheet(name);
   var n = CONFIG.HEADERS.length;
-  src.getRange(1, 1, 1, n).copyTo(t.getRange(1, 1, 1, n)); // header incl. the O/S ARRAYFORMULAs
+  src.getRange(1, 1, 1, n).copyTo(t.getRange(1, 1, 1, n)); // headers, including the O/S ARRAYFORMULAs
   var rows = Math.min(src.getMaxRows(), t.getMaxRows()) - 1;
   if (rows > 0) {
     src.getRange(2, 1, rows, n).copyTo(t.getRange(2, 1, rows, n), SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
@@ -373,7 +409,6 @@ function props_() {
   if (blocked.indexOf('Perth Hills') < 0) blocked.push('Perth Hills'); // always on
   return {
     secret: p.getProperty('SHARED_SECRET') || '',
-    testMode: String(p.getProperty('TEST_MODE') || 'true').toLowerCase() !== 'false', // safe default: test tab
     blocked: blocked,
     drafts: String(p.getProperty('CREATE_DRAFTS') || 'true').toLowerCase() !== 'false',
     autoSend: String(p.getProperty('AUTO_SEND') || 'false').toLowerCase() === 'true'
