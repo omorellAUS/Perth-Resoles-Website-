@@ -1,6 +1,8 @@
 // Minimal in-memory mocks of SpreadsheetApp / GmailApp / LockService / PropertiesService / ContentService
 // so apps-script/Code.gs can be run and tested with Node (no Google account needed).
-// Simulates the real Order Tracking layout: header ARRAYFORMULAs in O1 and S1 that "own" columns O and S.
+// Simulates the live Orders Tracking layout: header ARRAYFORMULAs in O1 and S1 that "own" columns O and S.
+// Backup 2026 already exists with the same headers. A header cell whose value is "#REF!" displays that error
+// (the spill is broken) even though the formula is still stored.
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
@@ -62,6 +64,7 @@ class Sheet {
   appendRow(vals) { const r = this.getLastRow() + 1; vals.forEach((v, i) => this.set(r, i + 1, { v, f: "" })); }
   display(r, c) {
     const cell = this.get(r, c);
+    if (cell.v === "#REF!") return "#REF!";
     if (this.arrayHeader && ARRAY_COLS[c]) {
       if (r === 1) return ARRAY_COLS[c];
       if (cell.v !== null && cell.v !== "") return "#REF!";
@@ -89,7 +92,15 @@ class Sheet {
 class Range {
   constructor(s, r, c, nr, nc) { Object.assign(this, { s, r, c, nr, nc }); }
   getDisplayValues() { const o = []; for (let i = 0; i < this.nr; i++) { const row = []; for (let j = 0; j < this.nc; j++) row.push(this.s.display(this.r + i, this.c + j)); o.push(row); } return o; }
-  getValues() { return this.getDisplayValues(); }
+  getValues() {
+    const o = [];
+    for (let i = 0; i < this.nr; i++) {
+      const row = [];
+      for (let j = 0; j < this.nc; j++) row.push(this.s.get(this.r + i, this.c + j).v);
+      o.push(row);
+    }
+    return o;
+  }
   getFormula() { return this.s.get(this.r, this.c).f || ""; }
   setValues(vals) {
     for (let i = 0; i < this.nr; i++) for (let j = 0; j < this.nc; j++) {
@@ -113,11 +124,17 @@ class Range {
   }
 }
 
+function makeOrderSheet(name) {
+  const sheet = new Sheet(name);
+  sheet.arrayHeader = true;
+  HEADERS.forEach((h, i) => sheet.set(1, i + 1, ARRAY_COLS[i + 1]
+    ? { v: null, f: i + 1 === 15 ? '={"List Price (x Pairs)";ARRAYFORMULA(...)}' : '={"Due Date";ARRAYFORMULA(...)}' } : { v: h, f: "" }));
+  return sheet;
+}
+
 export function createGas({ props = {}, seedRows = true } = {}) {
   const sheets = new Map();
-  const tracking = new Sheet("Order Tracking"); tracking.arrayHeader = true;
-  HEADERS.forEach((h, i) => tracking.set(1, i + 1, ARRAY_COLS[i + 1]
-    ? { v: null, f: i + 1 === 15 ? '={"List Price (x Pairs)";ARRAYFORMULA(...)}' : '={"Due Date";ARRAYFORMULA(...)}' } : { v: h, f: "" }));
+  const tracking = makeOrderSheet("Orders Tracking");
   if (seedRows) { // two fake existing orders (no real customer data)
     [["#AAAA", "Existing One", "one@example.org", "", new Date("2026-10-01"), "Basic Resole with Vibram XS Grip 4.0mm", "Vibram XS Grip", "4.0mm", "None", "", 1, "TC Pro", "44", 80],
      ["#BBBB", "Existing Two", "two@example.org", "", new Date("2026-10-05"), "Vibram XS Edge 4.0mm - Resole and Toe Cap (pair)", "Vibram XS Edge", "4.0mm", "Toe cap", "Both shoes", 1, "", "", 120]]
@@ -126,7 +143,8 @@ export function createGas({ props = {}, seedRows = true } = {}) {
   }
   const price = new Sheet("Price List");
   PRICE_LIST.forEach((row, i) => row.forEach((v, j) => price.set(i + 1, j + 1, { v, f: "" })));
-  sheets.set(tracking.name, tracking); sheets.set(price.name, price);
+  const backup2026 = makeOrderSheet("Backup 2026");
+  sheets.set(tracking.name, tracking); sheets.set(price.name, price); sheets.set(backup2026.name, backup2026);
 
   const drafts = [], logs = [];
   const propStore = { SHARED_SECRET: "test-secret", ...props };
@@ -143,7 +161,16 @@ export function createGas({ props = {}, seedRows = true } = {}) {
     PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => (k in propStore ? propStore[k] : null), setProperty: (k, v) => { propStore[k] = v; } }) },
     ContentService: { MimeType: { JSON: "JSON" }, createTextOutput: (t) => ({ text: t, setMimeType() { return this; }, getContent() { return this.text; } }) },
     Logger: { log: (m) => logs.push(String(m)) },
-    Utilities: { getUuid: () => crypto.randomUUID() },
+    Utilities: {
+      getUuid: () => crypto.randomUUID(),
+      formatDate: (date, timeZone, format) => {
+        const d = date instanceof Date ? date : new Date(date);
+        const parts = new Intl.DateTimeFormat("en-US", { timeZone, year: "numeric", hourCycle: "h23" }).formatToParts(d);
+        const year = parts.find((p) => p.type === "year").value;
+        if (format === "yyyy") return year;
+        throw new Error("unsupported format " + format);
+      },
+    },
     Session: { getActiveUser: () => ({ getEmail: () => "owner@example.org" }) },
     console, Date, JSON, Math, String, Number, Object, Array, Error, RegExp,
   };
